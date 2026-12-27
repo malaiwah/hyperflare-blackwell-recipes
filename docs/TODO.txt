@@ -83,11 +83,15 @@
     reads for identical context windows. Verify record order and byte equality
     as live counts change across graph replays before choosing a transport.
 
-[ ] Qualify Kimi K3.1 Pro steering on SM120 TP8 and TP16 exports. Compare
-    disabled and hard-closed mixture rows with a sidecar-free core, including
-    fused reductions, draft taps, prefix hits and rejected draft columns.
-    Verify both read sites under compiled replay with changing request scales
-    and no steady-state allocation, then measure native serving parity.
+[ ] Complete remaining Kimi K3.1 Pro steering qualification on SM120 TP8 and
+    TP16 exports: static `--steering-sidecar` multi-rank parity against a
+    sidecar-free core (including fused reductions, draft taps, prefix hits, and
+    rejected draft columns), `post_mlp_residual` exported-core serving, and
+    resolving the pre-existing Kimi-K3.1 TP16 VMM Level-2 wake failure
+    (`device error 1` on the first request after Level-2 sleep/wake).
+    Single-GPU SM120 compiled replay and TP16 `--steering-slot` exported-core
+    serving (zero-slot and live-swapped `--core-overlay steering=PATH`
+    schema-v3 sidecars on `post_attn_res_mix`) are qualified.
 
 [ ] Measure Kimi K3.1 Pro DSpark numerical parity and acceptance with opt-in
     unit-scale E4M3 full-context draft history against the BF16 default on a

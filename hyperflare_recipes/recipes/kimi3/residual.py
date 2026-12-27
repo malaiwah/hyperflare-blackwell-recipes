@@ -135,12 +135,13 @@ class ResidualStream:
                 delta = delta + addend
             if reduction_choice is not None:
                 delta = reduction_choice.sum(delta)
+            effective_delta = self.prefix if delta is None else delta
             if steer_sum:
                 # KEEP publishes the projected BF16 sum without adding the update twice.
                 if mode == REPLACE:
-                    current = delta
+                    current = effective_delta
                 elif mode == ADD:
-                    current = (self.prefix.float() + delta.float()).to(self.prefix.dtype)
+                    current = (self.prefix.float() + effective_delta.float()).to(self.prefix.dtype)
                 elif mode == KEEP:
                     current = self.prefix
                 else:
@@ -150,12 +151,11 @@ class ResidualStream:
                 self.prefix.copy_(steered)
                 mode = KEEP
             rows, hidden = self.prefix.shape
-            delta = self.prefix if delta is None else delta
             tap = output if raw_mixed is None else raw_mixed
             tile, warps = TILES[min(sources, len(TILES) - 1)]
             torch.library.wrap_triton(_mix)[(rows,)](
-                self.prefix, delta, self.blocks, score, norm, output, tap,
-                self.prefix.stride(0), delta.stride(0), self.blocks.stride(0), self.blocks.stride(1),
+                self.prefix, effective_delta, self.blocks, score, norm, output, tap,
+                self.prefix.stride(0), effective_delta.stride(0), self.blocks.stride(0), self.blocks.stride(1),
                 output.stride(0), tap.stride(0), float(eps), float(output_eps), hidden, sources, write, mode,
                 raw_mixed is not None, triton.next_power_of_2(hidden), tile, False, num_warps=warps)
 

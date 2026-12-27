@@ -14,7 +14,12 @@ from torch._subclasses.fake_tensor import FakeTensor, is_fake
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce, order_barrier
+from hyperflare_recipes.components.collectives import (
+    PreparedAllReduce,
+    _collective_reserve_sms,
+    _roce,
+    order_barrier,
+)
 
 _HISTORY_OWNERS = weakref.WeakValueDictionary()
 _HISTORY_HANDLES = itertools.count(1)
@@ -471,11 +476,24 @@ class PreparedInterleavedHistory:
         self._aux_stream_handle = 0
 
     def enable_concurrent(self, *, workspace, parallel_plans):
-        if workspace is not None and workspace.overlap:
-            self._aux_stream_handle = workspace.auxiliary_stream.cuda_stream
-            for local_plan in parallel_plans:
-                workspace.register_parallel(self.publish.plan, local_plan, reserve_sms=2)
-                workspace.register_parallel(self.consume.plan, local_plan, reserve_sms=2)
+        if workspace is None or not workspace.overlap:
+            return self
+        plans = tuple(parallel_plans)
+        if (
+            self.publish.single
+            or self.consume.single
+            or _roce(self.publish.runtime)
+            or _roce(self.consume.runtime)
+        ):
+            raise ValueError("concurrent interleaved history requires a prepared PCIe channel")
+        if not plans:
+            raise ValueError("concurrent interleaved history requires local parallel plans")
+        self._aux_stream_handle = workspace.auxiliary_stream.cuda_stream
+        publish_sms = _collective_reserve_sms(self.publish.runtime)
+        consume_sms = _collective_reserve_sms(self.consume.runtime)
+        for local_plan in plans:
+            workspace.register_parallel(self.publish.plan, local_plan, reserve_sms=publish_sms)
+            workspace.register_parallel(self.consume.plan, local_plan, reserve_sms=consume_sms)
         return self
 
     def start(self, table, end, *, dependencies=(), anchors=()):

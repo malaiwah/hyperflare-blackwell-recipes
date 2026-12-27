@@ -433,7 +433,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
-                                    draft_checkpoint=draft_checkpoint, peers=peers,
+                                    draft_checkpoint=draft_checkpoint, peers=peers, group=group,
                                     vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,

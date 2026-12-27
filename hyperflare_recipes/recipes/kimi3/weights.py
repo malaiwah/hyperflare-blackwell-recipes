@@ -46,7 +46,7 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
-             online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
+             online_mxfp8_scope="all", peers=None, group=None, vision=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
@@ -82,9 +82,10 @@ class ModelWeights:
                                             f"{PREFIX}.output_attn_res_proj.weight")
             from hyperflare_recipes.components.bf12_csr import bf12_csr_supported, pack_bf12_csr_head
             head_rows = shard.partition(config.vocabulary, alignment=64)
-            head_source = loader._sources["language_model.lm_head.weight"]
+            head_source = getattr(loader, "_sources", {}).get("language_model.lm_head.weight")
             pack_bf12_head = (
-                head_source.dtype == torch.bfloat16
+                head_source is not None
+                and head_source.dtype == torch.bfloat16
                 and head_source.ndim == 2
                 and torch.device(device).type == "cuda"
                 and bf12_csr_supported(
@@ -93,10 +94,11 @@ class ModelWeights:
                     in_features=int(head_source.shape[1]),
                 )
             )
+            head_kwargs = {"temporary": True} if pack_bf12_head else {}
             head = loader.load_tensor(
                 "language_model.lm_head.weight",
                 extent=slice(*head_rows),
-                temporary=pack_bf12_head,
+                **head_kwargs,
             )
             layers = []
             for index in range(len(config.layers)):
@@ -158,9 +160,17 @@ class ModelWeights:
             draft = DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,
                                       online_mxfp8=draft_online_mxfp8, **draft_args)
         if pack_bf12_head:
-            csr_group = peers[0] if peers is not None else None
+            csr_group = group if group is not None else (peers[0] if peers is not None else None)
+            if shard.world_size > 1 and csr_group is None:
+                raise ValueError(
+                    "BF12 + CSR lm_head packing with world_size > 1 requires an explicit process group"
+                )
             raw_head = head
-            head = pack_bf12_csr_head(raw_head, group=csr_group, unify_exp_lut=True)
+            head = pack_bf12_csr_head(
+                raw_head,
+                group=csr_group if shard.world_size > 1 else None,
+                unify_exp_lut=True,
+            )
             del raw_head
             torch.cuda.empty_cache()
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),

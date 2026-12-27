@@ -315,14 +315,12 @@ def _aux_residual_mix_steered(
             tile, num_warps=warps,
         )
         gate_in = gate_buf if (has_gate_in and gate_buf is not None) else None
-        _, _, new_state = steer_attnres_mixture(
+        steer_attnres_mixture(
             raw_mixed, output, norm, eps=float(eps), output_eps=float(output_eps),
             steering=steering, token_scale=token_scale, gate_state=gate_in,
             latch=bool(gate_latch), gate_mode=gate_mode,
-            inplace_output=True, return_mixed=False,
+            inplace_output=True, return_mixed=False, state_out=gate_buf,
         )
-        if gate_buf is not None and new_state is not None:
-            gate_buf.copy_(new_state)
 
 
 @_aux_residual_mix_steered.register_fake
@@ -1033,19 +1031,15 @@ class PreparedDecoder:
                     ).functional(session=session)
                     for j in range(n_sub)
                 )
+                from hyperflare_recipes.components.collectives import _island_row_shard
+
+                is_island = _island_row_shard(rs_runtime)
+                use_ws_rs = bool(is_island and reduce_step >= 512)
                 crs_ops = tuple(
                     PreparedReduceScatter(
                         source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.crs.{j}", concurrent=True,
-                    )
-                    for j in range(n_sub)
-                )
-                cag_ops = tuple(
-                    PreparedGatherShards(
-                        shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
-                        runtime=rs_runtime, coordinator=coordinator, session=session,
-                        name=f"{prefix}.cag.{j}", concurrent=True,
                     )
                     for j in range(n_sub)
                 )
@@ -1060,35 +1054,31 @@ class PreparedDecoder:
                     ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
                     for p in crs_ops
                 )
-                cag = tuple(
-                    ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
-                    for p in cag_ops
-                )
-                from hyperflare_recipes.components.collectives import _island_row_shard
-
-                is_island = _island_row_shard(rs_runtime)
-                use_ws_rs = bool(is_island and reduce_step >= 512)
                 if is_island:
                     sm_transport = "ws_ro" if use_ws_rs else "sm_local"
-                    crs_sm_src = tuple(
-                        PreparedReduceScatter(
-                            source[j * reduce_step : (j + 1) * reduce_step],
-                            shard_sub,
-                            runtime=rs_runtime,
-                            coordinator=coordinator,
-                            session=session,
-                            name=f"{prefix}.crs_sm.{j}",
-                            concurrent=True,
-                            transport=sm_transport,
+                    if use_ws_rs:
+                        # PreparedReduceScatter already defaults to ws_ro at reduce_step >= 512.
+                        crs_sm = crs
+                    else:
+                        crs_sm_src = tuple(
+                            PreparedReduceScatter(
+                                source[j * reduce_step : (j + 1) * reduce_step],
+                                shard_sub,
+                                runtime=rs_runtime,
+                                coordinator=coordinator,
+                                session=session,
+                                name=f"{prefix}.crs_sm.{j}",
+                                concurrent=True,
+                                transport=sm_transport,
+                            )
+                            for j in range(n_sub)
                         )
-                        for j in range(n_sub)
-                    )
-                    crs_sm = tuple(
-                        ConcurrentReduceScatter(
-                            p, workspace=workspace, session=session, parallel_plans=rs_parallel
-                        ).functional(session=session)
-                        for p in crs_sm_src
-                    )
+                        crs_sm = tuple(
+                            ConcurrentReduceScatter(
+                                p, workspace=workspace, session=session, parallel_plans=rs_parallel
+                            ).functional(session=session)
+                            for p in crs_sm_src
+                        )
                     cag_sm_src = tuple(
                         PreparedGatherShards(
                             shard_sub,
@@ -1108,7 +1098,20 @@ class PreparedDecoder:
                         ).functional(session=session)
                         for p in cag_sm_src
                     )
+                    cag = cag_sm
                 else:
+                    cag_ops = tuple(
+                        PreparedGatherShards(
+                            shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
+                            runtime=rs_runtime, coordinator=coordinator, session=session,
+                            name=f"{prefix}.cag.{j}", concurrent=True,
+                        )
+                        for j in range(n_sub)
+                    )
+                    cag = tuple(
+                        ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
+                        for p in cag_ops
+                    )
                     crs_sm = crs
                     cag_sm = cag
                 if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
@@ -1153,7 +1156,7 @@ class PreparedDecoder:
             if prev_rs_ops is not None and next_rs_ops is not None:
                 _, _, prev_crs, _, prev_crs_sm, _ = prev_rs_ops
                 _, _, next_crs, next_cag, next_crs_sm, next_cag_sm = next_rs_ops
-                for crs in (*prev_crs, *prev_crs_sm):
+                for crs in dict.fromkeys((*prev_crs, *prev_crs_sm)):
                     required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in next_in_plans:
                         workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
@@ -1167,11 +1170,11 @@ class PreparedDecoder:
                     required_sms = _collective_reserve_sms(getattr(expert_a2a, "runtime", None))
                     for local_plan in next_in_plans:
                         workspace.register_parallel(expert_a2a.plan, local_plan, reserve_sms=required_sms)
-                for cag in (*next_cag, *next_cag_sm):
+                for cag in dict.fromkeys((*next_cag, *next_cag_sm)):
                     required_sms = _collective_reserve_sms(getattr(cag.gather, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
                         workspace.register_parallel(cag.gather.plan, local_plan, reserve_sms=required_sms)
-                for crs in (*next_crs, *next_crs_sm):
+                for crs in dict.fromkeys((*next_crs, *next_crs_sm)):
                     required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
                         workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
@@ -1798,7 +1801,7 @@ class PreparedDecoder:
                                 crs_sm_halves[0],
                                 att_out_0,
                                 dependencies=() if last_comm is None else (last_comm,),
-                                anchors=(core_0,),
+                                anchors=(dsa_state[0].absorbed, dsa_state[1], dsa_state[2]),
                             )
                             core_1 = attention.attend_chunk(h, 2 * h, dsa_state, m)
                             att_out_1 = attention.finish_chunk(core_1, dsa_state[0].gate[h:])

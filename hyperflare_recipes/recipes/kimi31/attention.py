@@ -8,7 +8,7 @@ from typing import NamedTuple
 import torch
 from b12x.attention import dense_mla
 
-from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather
+from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather, _roce
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
@@ -55,6 +55,8 @@ class PreparedDSA(PreparedMLAProjection):
     partials by their LSE. Single-request prefill keeps local heads and reuses staged
     logical records whenever its visible history fits in the attention workspace.
     """
+
+    _overlap_history = False
 
     def __init__(self, weights, source, metadata, cache, *, index_cache, eps, mode, session, name, workspace,
                  buffers, latents=None, coordinator=None, context=None, peers=None, chunk_rows=None):
@@ -199,6 +201,8 @@ class PreparedDSA(PreparedMLAProjection):
             and self.indexer.sharded is not None
             and workspace is not None
             and workspace.overlap
+            and not self.history.publish.single
+            and not _roce(self.history.publish.runtime)
         )
         if self.history is not None:
             if self._overlap_history:
@@ -240,11 +244,12 @@ class PreparedDSA(PreparedMLAProjection):
         return tuple(plans)
 
     def supports_split_core(self, half_rows: int) -> bool:
+        attn_bounds = getattr(self, "attn_bounds", self.indexer.bounds)
         return bool(
             self.mode == "prefill"
             and self.history is not None
             and self.indexer.sharded is not None
-            and self.attn_bounds == ((0, half_rows), (half_rows, 2 * half_rows))
+            and attn_bounds == ((0, half_rows), (half_rows, 2 * half_rows))
         )
 
     def prepare_core(self, source, local, metadata):
@@ -346,10 +351,11 @@ class PreparedDSA(PreparedMLAProjection):
                 history = self.history(metadata.page_table[0], visible_end)
         if self.reuse_records:
             record_slab = torch.empty((self.slab_rows, RECORD_BYTES), dtype=FP8, device=source.device)
-        single_bound = len(self.attn_bounds) == 1
+        attn_bounds = getattr(self, "attn_bounds", self.indexer.bounds)
+        single_bound = len(attn_bounds) == 1
         attended = None if single_bound else torch.empty(
             (source.shape[0], self.heads, 512), dtype=source.dtype, device=source.device)
-        for start, end in self.attn_bounds:
+        for start, end in attn_bounds:
             rows = end - start
             part = self.parts[rows]
             positions, tables = metadata.positions[start:end], metadata.token_page_table[start:end]

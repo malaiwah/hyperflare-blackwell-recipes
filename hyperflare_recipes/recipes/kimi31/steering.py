@@ -9,11 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import io
-import json
-import math
 from pathlib import Path
 import os
-import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -31,10 +28,6 @@ KIMI31_ORTHO_TOL = 2e-3
 KIMI31_MAX_HEADER_BYTES = 64 << 20
 KIMI31_SUPPORTED_FORMATS = ("flare-runtime-steering-v1", "flare-runtime-steering-v2", "flare-runtime-steering-v3")
 
-_KEY = re.compile(r"^layers\.([0-9]+)\.([a-z_]+)\Z")
-_GATE = {"gate_probe", "gate_tau", "gate_temp"}
-_FIELDS = {"basis", "strength", "read_basis"} | _GATE
-
 
 def _sidecar_file(path: str | Path) -> Path:
     path = Path(path).expanduser()
@@ -50,93 +43,18 @@ def steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate field in steering sidecar header")
-    return fields
-
-
 def _read_header(stream, size, layer_count, hidden_size):
-    length = int.from_bytes(stream.read(8), "little")
-    if not 0 < length <= min(KIMI31_MAX_HEADER_BYTES, size - 8):
-        raise ValueError("invalid or truncated steering sidecar header size")
-    try:
-        entries = json.loads(stream.read(length).decode("utf-8"), object_pairs_hook=_unique_fields)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("steering sidecar header must be UTF-8 JSON") from exc
-    if not isinstance(entries, dict):
-        raise ValueError("steering sidecar header must be a JSON object")
-    metadata = entries.pop("__metadata__", {})
-    if not isinstance(metadata, dict) or not all(isinstance(v, str) for v in metadata.values()):
-        raise ValueError("steering sidecar __metadata__ must be a string mapping")
-    fmt = metadata.get("format")
-    version = metadata.get("schema_version")
-    if fmt is not None and fmt not in KIMI31_SUPPORTED_FORMATS:
-        raise ValueError(f"unsupported steering sidecar format: {fmt!r}")
-    if version is not None and (version not in ("1", "2", "3") or (fmt and fmt != f"flare-runtime-steering-v{version}")):
-        raise ValueError("invalid steering schema_version or mismatch with format")
-    if metadata.get("read_site", "post_attn_res_mix") not in ("post_attn_res_mix", "post_mlp_residual"):
-        raise ValueError("Kimi K3.1 steering read_site must be post_attn_res_mix or post_mlp_residual")
-    if metadata.get("gate_mode", "soft") not in ("soft", "hard"):
-        raise ValueError("steering gate_mode must be 'soft' or 'hard'")
-    if metadata.get("gate_latch", "true") not in ("true", "false"):
-        raise ValueError("steering gate_latch must be 'true' or 'false'")
+    from hyperflare_recipes.components.steering import validate_steering_header_v3
 
-    layers: dict[int, dict[str, str]] = {}
-    spans = []
-    for key, desc in entries.items():
-        match = _KEY.match(key)
-        if match is None or match[2] not in _FIELDS:
-            raise ValueError(f"unexpected steering tensor key: {key!r}")
-        index, name = int(match[1]), match[2]
-        if layer_count is not None and index >= layer_count:
-            raise ValueError(f"steering layer {index} outside the {layer_count}-layer decoder")
-        fields = layers.setdefault(index, {})
-        if name in fields:
-            raise ValueError(f"duplicate steering tensor for layers.{index}.{name}")
-        fields[name] = key
-        if not isinstance(desc, dict) or desc.get("dtype") not in ("F32", "BF16"):
-            raise ValueError(f"{key} must be FP32 or BF16")
-        shape, offsets = desc.get("shape"), desc.get("data_offsets")
-        if not isinstance(shape, list) or len(shape) > 2 or any(type(n) is not int or n < 1 for n in shape):
-            raise ValueError(f"invalid shape for {key}")
-        itemsize = 4 if desc["dtype"] == "F32" else 2
-        if (not isinstance(offsets, list) or len(offsets) != 2 or any(type(n) is not int for n in offsets)
-                or offsets[1] - offsets[0] != math.prod(shape) * itemsize):
-            raise ValueError(f"invalid data_offsets for {key}")
-        spans.append(offsets)
-    if not layers:
-        raise ValueError("steering sidecar contains no layer entries")
-    end = 0
-    for start, stop in sorted(spans):
-        if start != end:
-            raise ValueError("steering sidecar data_offsets must cover the payload without overlaps or holes")
-        end = stop
-    if end != size - 8 - length:
-        raise ValueError("steering sidecar data_offsets do not match the payload size")
-
-    for index, fields in layers.items():
-        if not {"basis", "strength"} <= fields.keys():
-            raise ValueError(f"layers.{index} requires both basis and strength")
-        if _GATE.intersection(fields) and not _GATE <= fields.keys():
-            raise ValueError(f"layers.{index} requires gate_probe, gate_tau and gate_temp together")
-        shape = entries[fields["basis"]]["shape"]
-        if len(shape) != 2 or not 1 <= shape[0] <= KIMI31_MAX_SUBSPACE_RANK:
-            raise ValueError(f"layers.{index}.basis requires shape [R,H] with rank 1 to {KIMI31_MAX_SUBSPACE_RANK}")
-        rank, width = shape
-        if hidden_size is None:
-            hidden_size = width
-        if width != hidden_size:
-            raise ValueError(f"layers.{index}.basis requires hidden size {hidden_size}")
-        if entries[fields["strength"]]["shape"] not in ([], [rank]):
-            raise ValueError(f"layers.{index}.strength must be a scalar or [{rank}]")
-        for name, expected in (("read_basis", shape), ("gate_probe", [width]), ("gate_tau", []), ("gate_temp", [])):
-            if name in fields and entries[fields[name]]["shape"] != expected:
-                raise ValueError(f"layers.{index}.{name} requires shape {expected}")
-    # Scalar strengths and thresholds are Python constants. All vectors and matrices persist as FP32.
-    weight_bytes = 4 * sum(math.prod(desc["shape"]) for desc in entries.values() if desc["shape"])
-    return metadata, layers, weight_bytes
+    return validate_steering_header_v3(
+        stream,
+        size,
+        layer_count=layer_count,
+        hidden_size=hidden_size,
+        allowed_read_sites=("post_attn_res_mix", "post_mlp_residual"),
+        max_subspace_rank=KIMI31_MAX_SUBSPACE_RANK,
+        max_header_bytes=KIMI31_MAX_HEADER_BYTES,
+    )
 
 
 def inspect_kimi31_sidecar_path(path: str | Path, *, layer_count: int | None = None,
@@ -153,7 +71,7 @@ def inspect_kimi31_sidecar_path(path: str | Path, *, layer_count: int | None = N
 
 def validate_kimi31_sidecar_path(path: str | Path, *, layer_count: int | None = None,
                                   hidden_size: int | None = None) -> int:
-    """Validate the layout and count replicated weight bytes without importing torch or reading payloads."""
+    """Validate the layout and count replicated weight bytes without reading tensor payloads."""
     path = _sidecar_file(path)
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
@@ -252,6 +170,11 @@ class Kimi31SteeringSidecar:
     ) -> Kimi31SteeringSidecar:
         """Allocate one zero-initialized runtime-replaceable steering slot covering all layers."""
         import torch
+        from hyperflare_recipes.components.steering import (
+            SCHEMA_V3_FORMAT,
+            SCHEMA_V3_GATE_LATCH_CHOICES,
+            SCHEMA_V3_GATE_MODE_CHOICES,
+        )
         from ignition.preparation import contract as c
         from ignition.preparation.persistent import persistent_zeros
         from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -351,7 +274,7 @@ class Kimi31SteeringSidecar:
             nbytes=layout["total_bytes"],
             offset=0,
             required_metadata={
-                "format": "flare-runtime-steering-v3",
+                "format": SCHEMA_V3_FORMAT,
                 "schema_version": "3",
                 "model_type": "kimi_k31",
                 "hidden_size": str(hidden_size),
@@ -363,14 +286,14 @@ class Kimi31SteeringSidecar:
                 c.overlay_metadata_scalar(
                     "gate_latch",
                     offset=0,
-                    choices={"true": 1.0, "false": 0.0},
-                    default_value=1.0,
+                    choices=dict(SCHEMA_V3_GATE_LATCH_CHOICES),
+                    default_value=SCHEMA_V3_GATE_LATCH_CHOICES["true"],
                 ),
                 c.overlay_metadata_scalar(
                     "gate_mode",
                     offset=4,
-                    choices={"soft": 0.0, "hard": 1.0},
-                    default_value=0.0,
+                    choices=dict(SCHEMA_V3_GATE_MODE_CHOICES),
+                    default_value=SCHEMA_V3_GATE_MODE_CHOICES["soft"],
                 ),
             ),
         )
@@ -650,7 +573,8 @@ def _build_steer_attnres_mixture_kernel():
         # or this slot layer is inactive (omitted from the runtime overlay).
         if skip_row:
             if WRITE_STATE:
-                if (not DYNAMIC_META) and HAS_GATE_PROBE:
+                need_probe_state = (layer_has_probe & dyn_latch) if DYNAMIC_META else HAS_GATE_PROBE
+                if need_probe_state:
                     sum_sq = tl.full((), 0.0, tl.float32)
                     dot_probe = tl.full((), 0.0, tl.float32)
                     for start in range(0, HIDDEN, BLOCK_D):
@@ -662,12 +586,19 @@ def _build_steer_attnres_mixture_kernel():
                         dot_probe += tl.sum(x * gp, 0)
                     inv_rms = tl.rsqrt(sum_sq / HIDDEN + eps_f)
                     proj = (dot_probe * inv_rms).to(tl.float32)
-                    if HARD_GATE:
-                        g = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
+                    if DYNAMIC_META:
+                        g_hard = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
+                        g_soft = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
+                        g = tl.where(dyn_hard, g_hard, g_soft).to(tl.float32)
+                        if HAS_GATE_IN:
+                            g = tl.where(gate_in >= 0.0, tl.maximum(gate_in, g), g)
                     else:
-                        g = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
-                    if LATCH and HAS_GATE_IN:
-                        g = tl.maximum(gate_in, g)
+                        if HARD_GATE:
+                            g = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
+                        else:
+                            g = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
+                        if LATCH and HAS_GATE_IN:
+                            g = tl.maximum(gate_in, g)
                     tl.store(NewStatePtr + row * new_state_stride, g)
                 else:
                     tl.store(NewStatePtr + row * new_state_stride, gate_in)
@@ -831,7 +762,8 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
                           eps: float, output_eps: float, steering: Kimi31LayerSteering, token_scale: torch.Tensor,
                           gate_state: torch.Tensor | None = None, latch: bool = True,
                           gate_mode: str = "soft", inplace_output: bool = False,
-                          return_mixed: bool = True) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+                          return_mixed: bool = True,
+                          state_out: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Project the raw mixture without feeding the correction back into the block history."""
     import torch
 
@@ -841,6 +773,13 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
         read_basis = read_basis.unsqueeze(0)
     rank = int(basis_2d.shape[0]) if basis_2d.ndim == 2 else 0
     rows, hidden = (int(raw_mixed.shape[0]), int(raw_mixed.shape[1])) if raw_mixed.ndim == 2 else (0, 0)
+    if state_out is not None and (
+        state_out.device != raw_mixed.device
+        or state_out.dtype != torch.float32
+        or state_out.shape != (rows, 1)
+        or (rows > 1 and state_out.stride(0) == 0)
+    ):
+        raise ValueError("steering state_out must be a non-broadcast FP32 [tokens, 1] tensor on the input device")
     can_fuse = (
         raw_mixed.device.type == "cuda"
         and raw_mixed.ndim == 2
@@ -928,11 +867,14 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
             out = unsteered_output if inplace_output else torch.empty_like(unsteered_output)
             mixed_out = torch.empty_like(raw_mixed) if return_mixed else None
             write_state = (steering.gate_probe is not None and bool(latch)) or dynamic_meta
-            new_state = (
-                torch.empty((rows, 1), dtype=torch.float32, device=raw_mixed.device)
-                if write_state
-                else gate_state
-            )
+            if write_state:
+                new_state = (
+                    state_out
+                    if state_out is not None
+                    else torch.empty((rows, 1), dtype=torch.float32, device=raw_mixed.device)
+                )
+            else:
+                new_state = gate_state
             if rows > 0 and hidden > 0:
                 block_d = min(1024, 1 << (hidden - 1).bit_length())
                 num_warps = 8 if block_d >= 1024 else 4
@@ -1010,4 +952,8 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
         active = active & (steering.strength != 0.0).any()
     final_out = torch.where(active, output, unsteered_output, out=unsteered_output if inplace_output else None)
     final_mixed = torch.where(active, mixed, raw_mixed) if return_mixed else None
+    if state_out is not None and state is not None:
+        if state is not state_out:
+            state_out.copy_(state)
+        state = state_out
     return final_out, final_mixed, state

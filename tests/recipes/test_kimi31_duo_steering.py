@@ -1317,3 +1317,185 @@ def test_compiled_steering_slot_replays_hot_swapped_overlays_without_allocations
             _same_bits(actual, orig)
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("mode", [KEEP, REPLACE, ADD])
+def test_residual_stream_mix_delta_none_post_mlp_residual(mix_device, mode):
+    """ResidualStream.mix handles delta=None cleanly when read_site='post_mlp_residual'."""
+    width = KIMI31_DEFAULT_HIDDEN_SIZE if mix_device == "cuda" else 64
+    gen = torch.Generator(device=mix_device).manual_seed(404 + mode)
+    prefix, block = torch.randn(2, 4, width, generator=gen, device=mix_device, dtype=torch.bfloat16).unbind()
+    blocks = torch.stack((block, torch.zeros_like(block)), dim=1)
+    score = block[0].float() * 0.01
+    norm = block[1]
+    layer = _layer(width, mix_device)
+    scales = torch.tensor([[0.0], [1.0], [0.5], [2.0]], device=mix_device)
+
+    args = dict(sources=1, write=1, score=score, norm=norm, eps=1e-5, output_eps=1e-5)
+    stream_none = _stream(prefix, blocks)
+    stream_explicit = _stream(prefix, blocks)
+    tap_none, tap_explicit = torch.empty_like(prefix), torch.empty_like(prefix)
+    out_none, gate_none = stream_none.mix(
+        None, mode, mixture=tap_none, steering=layer, token_scale=scales,
+        read_site="post_mlp_residual", return_gate_state=True, **args,
+    )
+    out_explicit, gate_explicit = stream_explicit.mix(
+        prefix.clone(), mode, mixture=tap_explicit, steering=layer, token_scale=scales,
+        read_site="post_mlp_residual", return_gate_state=True, **args,
+    )
+    _same_bits(out_none, out_explicit)
+    _same_bits(tap_none, tap_explicit)
+    _same_bits(stream_none.prefix, stream_explicit.prefix)
+    _same_bits(stream_none.blocks, stream_explicit.blocks)
+    torch.testing.assert_close(gate_none, gate_explicit)
+
+
+def test_shared_v3_steering_validator_and_slot_contract_stay_aligned(tmp_path):
+    """validate_slot_steering_file shares schema-v3 rules with validate_kimi31_sidecar_path and allocate_slot."""
+    from hyperflare_recipes.components.steering import (
+        SCHEMA_V3_FORMAT,
+        SCHEMA_V3_GATE_LATCH_CHOICES,
+        SCHEMA_V3_GATE_MODE_CHOICES,
+        validate_slot_steering_file,
+    )
+
+    width, num_layers = 16, 4
+    slot = Kimi31SteeringSidecar.allocate_slot("cpu", hidden_size=width, layer_count=num_layers)
+    spec = slot.overlay_spec
+    assert spec is not None
+    req_meta = {entry["key"]: entry["value"] for entry in spec["required_metadata"]}
+    assert req_meta["format"] == SCHEMA_V3_FORMAT
+    assert req_meta["schema_version"] == "3"
+    assert req_meta["read_site"] == "post_attn_res_mix"
+    by_scalar = {s["key"]: {c["value"]: c["scalar"] for c in s["choices"]} for s in spec["metadata_scalars"]}
+    assert by_scalar["gate_latch"] == dict(SCHEMA_V3_GATE_LATCH_CHOICES)
+    assert by_scalar["gate_mode"] == dict(SCHEMA_V3_GATE_MODE_CHOICES)
+
+    valid_path = tmp_path / "slot_v3.safetensors"
+    meta = {
+        "format": SCHEMA_V3_FORMAT,
+        "schema_version": "3",
+        "read_site": "post_attn_res_mix",
+        "gate_latch": "true",
+        "gate_mode": "soft",
+    }
+    save_file(_directions(2, width, gated=True, dual=True), valid_path, metadata=meta)
+    parsed_meta, layers, nbytes = validate_slot_steering_file(
+        valid_path, layer_count=num_layers, hidden_size=width
+    )
+    assert parsed_meta["format"] == SCHEMA_V3_FORMAT
+    assert list(layers.keys()) == [2]
+    assert nbytes == validate_kimi31_sidecar_path(valid_path, layer_count=num_layers, hidden_size=width)
+
+    # Reject non-v3 format or post_mlp_residual for slot overlays.
+    v2_path = tmp_path / "slot_v2.safetensors"
+    save_file(_directions(2, width), v2_path, metadata={"format": "flare-runtime-steering-v2", "schema_version": "2"})
+    with pytest.raises(ValueError, match="schema_version '3'"):
+        validate_slot_steering_file(v2_path, layer_count=num_layers, hidden_size=width)
+
+    bad_site_path = tmp_path / "slot_bad_site.safetensors"
+    save_file(_directions(2, width), bad_site_path, metadata={**meta, "read_site": "post_mlp_residual"})
+    with pytest.raises(ValueError, match="read_site"):
+        validate_slot_steering_file(bad_site_path, layer_count=num_layers, hidden_size=width)
+
+
+@pytest.mark.parametrize("device_name", ["cpu", pytest.param("cuda", marks=CUDA)])
+@pytest.mark.parametrize("aliased", [False, True])
+def test_steer_attnres_mixture_state_out_writes_directly(device_name, aliased):
+    """steer_attnres_mixture writes gate_state directly into state_out, including in-place alias."""
+    width = KIMI31_DEFAULT_HIDDEN_SIZE if device_name == "cuda" else 64
+    gen = torch.Generator(device=device_name).manual_seed(613)
+    raw = torch.randn(4, width, generator=gen, device=device_name, dtype=torch.bfloat16)
+    unsteered = torch.randn(4, width, generator=gen, device=device_name, dtype=torch.bfloat16)
+    norm = torch.linspace(0.5, 1.5, width, device=device_name).bfloat16()
+    scales = torch.tensor([[0.0], [1.0], [1.5], [0.25]], device=device_name)
+    prev = torch.tensor([[0.2], [0.1], [0.8], [0.0]], device=device_name)
+    layer = _layer(width, device_name)
+
+    ref_out, _, ref_state = steer_attnres_mixture(
+        raw, unsteered.clone(), norm, eps=1e-5, output_eps=1e-5,
+        steering=layer, token_scale=scales, gate_state=prev.clone(),
+        latch=True, gate_mode="soft", inplace_output=True, return_mixed=False,
+    )
+    gate_in = prev.clone()
+    state_buf = gate_in if aliased else torch.full_like(prev, -99.0)
+    out, _, returned_state = steer_attnres_mixture(
+        raw, unsteered.clone(), norm, eps=1e-5, output_eps=1e-5,
+        steering=layer, token_scale=scales, gate_state=gate_in,
+        latch=True, gate_mode="soft", inplace_output=True, return_mixed=False,
+        state_out=state_buf,
+    )
+    assert returned_state is state_buf
+    _same_bits(out, ref_out)
+    torch.testing.assert_close(state_buf, ref_state)
+
+    with pytest.raises(ValueError, match="state_out"):
+        steer_attnres_mixture(
+            raw, unsteered, norm, eps=1e-5, output_eps=1e-5,
+            steering=layer, token_scale=scales, state_out=torch.empty((4,), device=device_name),
+        )
+
+
+@pytest.mark.parametrize("device_name", ["cpu", pytest.param("cuda", marks=CUDA)])
+@pytest.mark.parametrize("gate_mode", ["soft", "hard"])
+def test_steering_slot_matches_static_gate_state_on_zero_scale_rows(tmp_path, device_name, gate_mode):
+    """Static LayerSteering and dynamic LayerSteeringSlot write identical gate_state when ts == 0.0."""
+    width = KIMI31_DEFAULT_HIDDEN_SIZE if device_name == "cuda" else 16
+    gen = torch.Generator(device=device_name).manual_seed(729)
+    raw = torch.randn(4, width, generator=gen, device=device_name, dtype=torch.bfloat16)
+    original = torch.full_like(raw, -1.25)
+    norm = torch.linspace(0.5, 1.5, width, device=device_name).bfloat16()
+    scales = torch.tensor([[0.0], [1.0], [0.0], [2.0]], device=device_name)
+
+    path = tmp_path / f"zero_scale_{gate_mode}_{device_name}.safetensors"
+    meta = {
+        "format": "flare-runtime-steering-v3",
+        "schema_version": "3",
+        "model_type": "kimi_k31",
+        "hidden_size": str(width),
+        "num_layers": "2",
+        "read_site": "post_attn_res_mix",
+        "gate_latch": "true",
+        "gate_mode": gate_mode,
+    }
+    tensors = _directions(1, width, gated=True, dual=False)
+    save_file(tensors, path, metadata=meta)
+    static = Kimi31SteeringSidecar.load(path, device_name, hidden_size=width, layer_count=2)
+    slot = Kimi31SteeringSidecar.allocate_slot(device_name, hidden_size=width, layer_count=2)
+
+    # Empty zero slot keeps -1.0 sentinel on zero-scale rows without touching probe.
+    zero_out, _, zero_state = steer_attnres_mixture(
+        raw, original, norm, eps=1e-5, output_eps=1e-5,
+        steering=slot.layers[1], token_scale=scales, gate_state=None,
+        latch=True, gate_mode=gate_mode, return_mixed=False,
+    )
+    _same_bits(zero_out, original)
+    assert torch.equal(zero_state, torch.full((4, 1), -1.0, device=device_name))
+
+    # Populated slot produces identical gate_state to static sidecar on both ts==0 and ts>0 rows.
+    _populate_slot_from_spec(slot, tensors, meta)
+    static_out, _, static_state = steer_attnres_mixture(
+        raw, original, norm, eps=1e-5, output_eps=1e-5,
+        steering=static.layers[1], token_scale=scales, gate_state=None,
+        latch=True, gate_mode=gate_mode, return_mixed=False,
+    )
+    slot_out, _, slot_state = steer_attnres_mixture(
+        raw, original, norm, eps=1e-5, output_eps=1e-5,
+        steering=slot.layers[1], token_scale=scales, gate_state=None,
+        latch=True, gate_mode=gate_mode, return_mixed=False,
+    )
+    _same_bits(slot_out, static_out)
+    torch.testing.assert_close(slot_state, static_state, rtol=0.0, atol=1e-6)
+    # Also verify latching with an existing gate_state on ts == 0.0 rows.
+    prev = torch.tensor([[0.9], [0.1], [0.0], [0.5]], device=device_name)
+    _, _, static_latched = steer_attnres_mixture(
+        raw, original, norm, eps=1e-5, output_eps=1e-5,
+        steering=static.layers[1], token_scale=scales, gate_state=prev,
+        latch=True, gate_mode=gate_mode, return_mixed=False,
+    )
+    _, _, slot_latched = steer_attnres_mixture(
+        raw, original, norm, eps=1e-5, output_eps=1e-5,
+        steering=slot.layers[1], token_scale=scales, gate_state=prev,
+        latch=True, gate_mode=gate_mode, return_mixed=False,
+    )
+    torch.testing.assert_close(slot_latched, static_latched, rtol=0.0, atol=1e-6)
