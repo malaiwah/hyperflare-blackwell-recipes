@@ -45,8 +45,13 @@
   reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
-  `--packed-prefill` and `--mixed-prefill` are rejected with circular
-  sliding-window KV; `--native-dense-activations` remains available.
+  `--packed-prefill` batches short text prompts. `--mixed-prefill` combines
+  one text prompt with decode or Assistant verification. Each request stages
+  its own sliding window. Verification commits the entire prompt and only
+  the accepted input prefix for each decode request. Both flags are opt-in;
+  SM120 packed and mixed sliding parity and rollback tests pass, while
+  exported-core serving remains unqualified. Image prompts and
+  prompt scoring use single-request prefill.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.
@@ -91,6 +96,23 @@
   supports recipient headers (`self` reasoning, `commentary`/`user` content),
   ATEM tool calls, and `low`, `medium`, `high`, or `xhigh` reasoning effort
   (default `xhigh`).
+- **Runtime steering (`--steering-sidecar PATH`):** Loads a Flare Schema-v2
+  safetensors sidecar (`format = "flare-runtime-steering-v2"`, rank 1..3
+  orthonormal `basis` `[R, 6656]`, scalar or `[R]` `strength` in `[0, 2]`,
+  optional `post_o_proj` `read_basis` `[R, 6656]`; `pre_o_proj` is not
+  implemented) indexed by decoder layer `0..51` and applies
+  `project_subspace_steering` to each active layer's post-MLP block residual
+  output before DFlash2 context capture. Per-request
+  `core_parameters.steering_scale` in `[0.0, 1.0]` defaults to `0.0` (bit-exact
+  passthrough), isolates prefix caches across scales, and hashes the sidecar
+  under `muse_glimmer.steering_sidecar_sha256` (`ParameterScope.TARGET_WEIGHT`)
+  so `--reuse-weights` never mixes unsteered and steered cores. SM120 TP1
+  qualification covers CPU contract/decoder/manifest tests, SM120 CUDA parity,
+  CUDA Graph replay, `torch.compile(fullgraph=True)`, compiled
+  `ignition export`, `--reuse-weights` mismatch/match verification, and live
+  `flare run` serving (`0.0` bit-exact parity, active `0.5`/`1.0` and mixed-scale
+  concurrent batch isolation, prefix-cache isolation, and multimodal vision);
+  two-host TP2 and SM103/SM121 remain tracked in `docs/TODO.txt`.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

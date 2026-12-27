@@ -279,6 +279,7 @@ jobs:
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_muse_glimmer_steering.py \
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_glm54_recipe.py \
@@ -291,6 +292,8 @@ jobs:
             tests/recipes/test_deepseek41_scratch.py \
             tests/recipes/test_deepseek41_tp3_clean_port.py \
             tests/recipes/test_deepseek41_row_shard_prefill.py \
+            tests/recipes/test_deepseek41_row_shard_attention.py \
+            tests/recipes/test_deepseek41_attn_direct_share.py \
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_persistent_decode.py \
             tests/recipes/test_deepseek41_trellismx.py \

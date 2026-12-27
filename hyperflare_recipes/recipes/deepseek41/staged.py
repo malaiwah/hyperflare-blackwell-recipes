@@ -5494,6 +5494,44 @@ def _rs_sel_rows(decoder, rs_carry_layout: _RowShardCarryLayout) -> int:
     return int(rs_carry_layout.half_tokens) if is_dcp else int(rs_carry_layout.shard_tokens)
 
 
+def _verify_wg_handoff_destination(
+    weight_handoff: list | None,
+    out_next_qb: tuple[torch.Tensor, torch.Tensor] | None,
+    out_next_woa: tuple[torch.Tensor, torch.Tensor] | None,
+) -> None:
+    """Fail closed during tracing when a row-sharded weight gather omits caller carry buffers."""
+    if weight_handoff is None:
+        return
+    if not weight_handoff:
+        if out_next_qb is not None or out_next_woa is not None:
+            raise RuntimeError(
+                "staged row-shard weight gather produced no handoff for caller carry buffers"
+            )
+        return
+    handoff = weight_handoff[0]
+    if out_next_qb is not None:
+        qb = getattr(handoff, "q_b", None)
+        qb_vals = getattr(getattr(qb, "weight", None), "values", None)
+        qb_sc_ok = True
+        if qb_vals is None and isinstance(qb, tuple) and len(qb) == 2:
+            qb_vals = qb[0]
+            qb_sc_ok = qb[1] is out_next_qb[1]
+        if qb_vals is not out_next_qb[0] or not qb_sc_ok:
+            raise RuntimeError(
+                "staged row-shard weight gather did not write q_b into caller out_next_qb carry buffer"
+            )
+    if out_next_woa is not None:
+        pending_wo = getattr(handoff, "pending_wo", None)
+        if pending_wo is None:
+            pending_wo = getattr(handoff, "pending_woa", None)
+        woa_vals = getattr(pending_wo, "woa_vals_out", None)
+        woa_sc = getattr(pending_wo, "woa_sc_out", None)
+        if woa_vals is not out_next_woa[0] or woa_sc is not out_next_woa[1]:
+            raise RuntimeError(
+                "staged row-shard weight gather did not write wo_a into caller out_next_woa carry buffer"
+            )
+
+
 class _RowShardStemStage:
     """Row-sharded DMA stem: ``batch.validate + batch.begin + embed + window_metadata + shard_inputs + L0``."""
 
@@ -5760,6 +5798,7 @@ class _RowShardStemStage:
             token_scale=token_scale,
             **layer0_kw,
         )
+        _verify_wg_handoff_destination(layer0_kw.get("weight_handoff"), out_next_qb, out_next_woa)
         _rs_store_outgoing(incoming, pre_mix, cf, out_mode=self.l0_out_mode)
 
         if defer_l15_publish:
@@ -5955,6 +5994,7 @@ class _RowShardLayerStage:
             token_scale=metadata.steering_scale,
             **layer_kw,
         )
+        _verify_wg_handoff_destination(layer_kw.get("weight_handoff"), out_next_qb, out_next_woa)
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode)
 
         if new_selection is not None and isinstance(new_selection[0], tuple):
@@ -6157,6 +6197,11 @@ class _RowShardEngramPairStage:
             token_scale=metadata.steering_scale,
             **kw_a,
         )
+        _verify_wg_handoff_destination(
+            kw_a.get("weight_handoff"),
+            kw_a.get("out_next_qb"),
+            kw_a.get("out_next_woa"),
+        )
 
         kw_b: dict[str, object] = {
             "out_mlp_a": cf["mlp_a"],
@@ -6219,6 +6264,11 @@ class _RowShardEngramPairStage:
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
             **kw_b,
+        )
+        _verify_wg_handoff_destination(
+            kw_b.get("weight_handoff"),
+            kw_b.get("out_next_qb"),
+            kw_b.get("out_next_woa"),
         )
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode_b)
 
