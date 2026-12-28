@@ -783,6 +783,7 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
     can_fuse = (
         raw_mixed.device.type == "cuda"
         and raw_mixed.ndim == 2
+        and hidden > 0
         and unsteered_output.shape == raw_mixed.shape
         and raw_mixed.dtype == torch.bfloat16
         and unsteered_output.dtype == torch.bfloat16

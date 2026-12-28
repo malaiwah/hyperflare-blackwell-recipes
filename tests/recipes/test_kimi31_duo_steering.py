@@ -1499,3 +1499,28 @@ def test_steering_slot_matches_static_gate_state_on_zero_scale_rows(tmp_path, de
         latch=True, gate_mode=gate_mode, return_mixed=False,
     )
     torch.testing.assert_close(slot_latched, static_latched, rtol=0.0, atol=1e-6)
+
+
+def test_steer_attnres_mixture_skips_fused_kernel_when_hidden_is_zero(monkeypatch):
+    """can_fuse requires hidden > 0 so zero-width CUDA inputs never allocate uninitialized fused outputs."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.recipes.kimi31 import steering as steering_mod
+
+    def _fail_fused(*_args, **_kwargs):
+        raise AssertionError("fused Triton kernel must not be selected when hidden == 0")
+
+    monkeypatch.setattr(steering_mod, "_STEER_ATTNRES_MIXTURE_KERNEL", _fail_fused)
+
+    with FakeTensorMode():
+        raw = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
+        original = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
+        norm = torch.empty((0,), dtype=torch.bfloat16, device="cuda")
+        basis = torch.empty((1, 0), dtype=torch.float32, device="cuda")
+        probe = torch.empty((0,), dtype=torch.float32, device="cuda")
+        scales = torch.ones((4, 1), dtype=torch.float32, device="cuda")
+        layer = Kimi31LayerSteering(basis=basis, strength=1.0, gate_probe=probe, gate_tau=0.0, gate_temp=0.5)
+        out, mixed, state = steer_attnres_mixture(
+            raw, original, norm, eps=1e-5, output_eps=1e-5,
+            steering=layer, token_scale=scales, latch=True, gate_mode="soft",
+        )
+        assert out.shape == (4, 0) and mixed.shape == (4, 0) and state.shape == (4, 1)
