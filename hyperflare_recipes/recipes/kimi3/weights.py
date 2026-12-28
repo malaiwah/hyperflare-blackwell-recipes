@@ -50,7 +50,7 @@ class ModelWeights:
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
-             replicate_routers=False, steering_sidecar=None, steering_slot=False):
+             replicate_routers=False, steering_sidecar=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -64,18 +64,11 @@ class ModelWeights:
                               replicate_routers=replicate_routers) as loader:
             config = loader.config
             steering = None
-            if steering_sidecar is not None and steering_slot:
-                raise ValueError("steering_sidecar and steering_slot are mutually exclusive")
             if steering_sidecar is not None:
                 from hyperflare_recipes.recipes.kimi31.steering import Kimi31SteeringSidecar
 
                 steering = Kimi31SteeringSidecar.load(steering_sidecar, device, hidden_size=config.hidden,
                                                        layer_count=len(config.layers))
-            elif steering_slot:
-                from hyperflare_recipes.recipes.kimi31.steering import Kimi31SteeringSidecar
-
-                steering = Kimi31SteeringSidecar.allocate_slot(device, hidden_size=config.hidden,
-                                                               layer_count=len(config.layers))
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
             output_res_score = loader.score(f"{PREFIX}.output_attn_res_norm.weight",

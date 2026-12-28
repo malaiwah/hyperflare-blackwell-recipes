@@ -38,7 +38,6 @@ from .steering import (
     KIMI31_DEFAULT_HIDDEN_SIZE,
     KIMI31_DEFAULT_LAYERS,
     inspect_kimi31_sidecar_path,
-    kimi31_slot_bytes,
 )
 
 # Three replicated BF16 projection matrices and two LayerNorm vectors per DSA layer.
@@ -86,15 +85,8 @@ class Kimi31Parameters(Kimi3Parameters):
         None, flag="--steering-sidecar", metavar="PATH", value_type=str,
         group="advanced options", scope=ParameterScope.TARGET_WEIGHT, in_dict=False,
         help="safetensors directions for the post-MLP AttnRes mixture or running block sum; "
-             "set core_parameters.steering_scale per request in [0, 2.5] (default 0)",
+             "set core_parameters.calibration_scale per request in [0, 2.5] (default 0)",
         status_label=lambda path: f"steering sidecar ({Path(path).name})" if path else None,
-    )
-
-    steering_slot: bool = param(
-        False, flag="--steering-slot",
-        group="advanced options", scope=ParameterScope.TARGET_WEIGHT, in_dict=False,
-        help="allocate a zero-initialized runtime-replaceable steering overlay slot (`--core-overlay steering=PATH`)",
-        status_label=lambda enabled: "runtime steering slot" if enabled else None,
     )
 
     # Parameter copies for TP sizing, compilation and manifest serialization share one file identity.
@@ -102,8 +94,6 @@ class Kimi31Parameters(Kimi3Parameters):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.steering_slot and self.steering_sidecar is not None:
-            raise UsageError("--steering-slot and --steering-sidecar are mutually exclusive")
         path = self.steering_sidecar
         if path is None:
             object.__setattr__(self, "_steering_plan", None)
@@ -125,16 +115,12 @@ class Kimi31Parameters(Kimi3Parameters):
         entries = super().manifest_parameters(context)
         if self._steering_plan is not None:
             entries.append(("kimi31.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, self.expected_steering_sha256))
-        if self.steering_slot:
-            entries.append(("kimi31.steering_slot", ParameterScope.TARGET_WEIGHT, True))
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
         if self.steering_sidecar is not None:
             result["steering_sidecar"] = self.steering_sidecar
-        if self.steering_slot:
-            result["steering_slot"] = True
         return result
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
@@ -148,11 +134,6 @@ class Kimi31Parameters(Kimi3Parameters):
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self._steering_plan is not None:
             weights_bytes += self._steering_plan.weight_bytes
-        elif self.steering_slot:
-            weights_bytes += kimi31_slot_bytes(
-                hidden_size=KIMI31_DEFAULT_HIDDEN_SIZE,
-                layer_count=KIMI31_DEFAULT_LAYERS,
-            )
         if context.world_size is not None and context.world_size > 1:
             # Every K3.1 checkpoint stores one BF16 indexer, but each rank loads a full copy.
             weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size

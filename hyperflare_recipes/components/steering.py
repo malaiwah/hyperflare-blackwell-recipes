@@ -54,18 +54,19 @@ def bind_steering_contract(
     *,
     enabled: bool,
     maximum: float = 1.0,
+    parameter_name: str = STEERING_PARAMETER,
 ) -> tuple[dict, ...]:
     """Attach the scale-only contract to text-forward graph input maps."""
     if not math.isfinite(maximum) or maximum <= 0.0:
         raise ValueError("steering scale maximum must be finite and positive")
     if not enabled:
         return ()
-    parameter = c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=maximum)
+    parameter = c.core_parameter(parameter_name, 0.0, minimum=0.0, maximum=maximum)
     steering_binding = c.binding(
         STEERING_BUFFER,
         p.CORE_PARAMETER,
         p.SUBMISSION_ROW,
-        parameter=STEERING_PARAMETER,
+        parameter=parameter_name,
     )
     for kind, kind_inputs in inputs.items():
         if kind in TEXT_FORWARD_GRAPH_KINDS:
@@ -232,35 +233,6 @@ def validate_steering_header_v3(
                 raise ValueError(f"layers.{index}.{name} requires shape {expected}")
     # Scalar strengths and thresholds are Python constants. All vectors and matrices persist as FP32.
     weight_bytes = 4 * sum(math.prod(desc["shape"]) for desc in entries.values() if desc["shape"])
-    return metadata, layers, weight_bytes
-
-
-def validate_slot_steering_file(
-    path: str | Path,
-    *,
-    layer_count: int | None = None,
-    hidden_size: int | None = None,
-    required_read_site: str = "post_attn_res_mix",
-    max_subspace_rank: int = MAX_SUBSPACE_RANK,
-) -> tuple[dict[str, str], dict[int, dict[str, str]], int]:
-    """Validate a schema-v3 steering file intended for a runtime overlay slot."""
-    resolved = Path(path).expanduser()
-    if not resolved.is_file():
-        raise ValueError(f"steering sidecar is not a file: {resolved}")
-    with resolved.open("rb") as stream:
-        size = resolved.stat().st_size
-        metadata, layers, weight_bytes = validate_steering_header_v3(
-            stream,
-            size,
-            layer_count=layer_count,
-            hidden_size=hidden_size,
-            allowed_read_sites=(required_read_site,),
-            max_subspace_rank=max_subspace_rank,
-        )
-    if metadata.get("format") != SCHEMA_V3_FORMAT or metadata.get("schema_version") != "3":
-        raise ValueError(f"steering slot overlay requires format {SCHEMA_V3_FORMAT!r} and schema_version '3'")
-    if metadata.get("read_site") != required_read_site:
-        raise ValueError(f"steering slot overlay requires read_site {required_read_site!r}")
     return metadata, layers, weight_bytes
 
 

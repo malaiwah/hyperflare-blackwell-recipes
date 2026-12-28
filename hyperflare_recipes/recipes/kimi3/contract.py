@@ -12,6 +12,7 @@ from .config import PAGE_TOKENS
 from .vision import PATCH_CAPACITIES, FEATURES
 
 KIMI31_STEERING_MAX_SCALE = 2.5
+KIMI31_CALIBRATION_PARAMETER = "calibration_scale"
 VISION = dict(features_per_request=FEATURES, max_images=4, patches_per_feature=4, patch_capacities=list(PATCH_CAPACITIES))
 
 
@@ -53,12 +54,17 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None,
-            vision=True, replicated: bool | None = None, steering: bool = False, overlays=()):
+            vision=True, replicated: bool | None = None, steering: bool = False):
     if replicated is not None and type(replicated) is not bool:
         raise ValueError("Kimi history region replicated flag must be a bool or None")
     is_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
-    core_parameters = bind_steering_contract(inputs, enabled=steering, maximum=KIMI31_STEERING_MAX_SCALE)
+    core_parameters = bind_steering_contract(
+        inputs,
+        enabled=steering,
+        maximum=KIMI31_STEERING_MAX_SCALE,
+        parameter_name=KIMI31_CALIBRATION_PARAMETER,
+    )
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
@@ -74,5 +80,4 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor),
         vision={**VISION, "feature_slots": image_slots} if vision else None,
-        frontend=FRONTEND if vision else frontend(vision=False), core_parameters=core_parameters,
-        overlays=overlays)
+        frontend=FRONTEND if vision else frontend(vision=False), core_parameters=core_parameters)

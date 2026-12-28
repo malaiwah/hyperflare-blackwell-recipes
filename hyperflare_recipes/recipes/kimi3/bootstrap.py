@@ -427,9 +427,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
     draft_checkpoint = Path(config.draft_checkpoint).resolve() if config.drafting else None
     steering_sidecar = getattr(config.parameters, "steering_sidecar", None)
-    steering_slot = bool(getattr(config.parameters, "steering_slot", False))
     expected_steering_sha256 = getattr(config.parameters, "expected_steering_sha256", None)
-    has_steering = steering_sidecar is not None or steering_slot
+    has_steering = steering_sidecar is not None
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
@@ -443,10 +442,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
-                                    replicate_routers=replicate_routers, steering_sidecar=steering_sidecar,
-                                    steering_slot=steering_slot)
-        if not steering_slot:
-            weights.verify_steering(expected_steering_sha256)
+                                    replicate_routers=replicate_routers, steering_sidecar=steering_sidecar)
+        weights.verify_steering(expected_steering_sha256)
         del manifest
         release_unused()
     if tiered.enabled:
@@ -706,8 +703,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
-        if getattr(weights.steering, "overlay_buffer", None) is not None:
-            buffers[weights.steering.overlay_buffer_name] = weights.steering.overlay_buffer
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     forwards, signatures, metadata = {}, {}, {}
@@ -938,11 +933,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), 163586]))
     frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=KIMI_MOONVIT_IMAGE_SPEC if patches else None)
     frontend["template_encoding"] = 1
-    contract_overlays = (
-        (weights.steering.overlay_spec,)
-        if getattr(weights.steering, "overlay_spec", None) is not None
-        else ()
-    )
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=config.page_tokens, frontend=frontend,
@@ -950,8 +940,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         model_contract=prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
                                         vocabulary=vocabulary, page_tokens=config.page_tokens,
                                         draft_lag=0 if drafting else None, vision=bool(patches),
-                                        replicated=context is None, steering=has_steering,
-                                        overlays=contract_overlays))
+                                        replicated=context is None, steering=has_steering))
     free, total = torch.cuda.mem_get_info(device)
     offloaded_bytes = (
         0
